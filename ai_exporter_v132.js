@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Universal AI Chat Exporter （ChatGPT / Gemini / Grok）
 // @namespace    local.only.exporter
-// @version      1.3.2
-// @description  Export ChatGPT / Gemini / Grok conversations to Markdown/JSON. Better TeX extraction, multiline math normalization, unified attachment/image fallback scan (all platforms), optional embedded images (data URI, Typora-friendly HTML), UI isolated via Shadow DOM.
+// @version      1.3.2-fixed-codeblocks
+// @description  Export ChatGPT / Gemini / Grok conversations to Markdown/JSON. Fixed codeblocks newlines + removed ChatGPT "代码/Code" header + list codeblock flattening.
 // @match        https://chat.openai.com/*
 // @match        https://chatgpt.com/*
 // @match        https://gemini.google.com/*
@@ -409,6 +409,16 @@
       const cls = (el.className||"").toString().toLowerCase();
       if (aria.includes("copy") || aria.includes("复制")) return true;
       if (cls.includes("copy") && tag !== "a") return true;
+
+      // ✅ FIX: 过滤 ChatGPT 代码块 header 的“代码/Code”文字行（避免导出成正文）
+      const txt = (el.textContent || "").trim();
+      const isCodeHeaderWord = (txt === "代码" || txt.toLowerCase() === "code");
+      if (isCodeHeaderWord) {
+        // 常见结构：header 后紧跟 pre，或同一容器内有 pre
+        const nextIsPre = el.nextElementSibling?.tagName?.toLowerCase() === "pre";
+        const hasPreNearby = !!(el.parentElement?.querySelector?.("pre"));
+        if (nextIsPre || hasPreNearby) return true;
+      }
     }
     return false;
   }
@@ -846,6 +856,14 @@
     return out;
   }
 
+  // ✅ FIX helper: indent multiline list item content properly (preserve code fences)
+  function indentMultilineForList(s, indent) {
+    const lines = (s || "").split("\n");
+    if (lines.length <= 1) return s;
+    const pad = " ".repeat(indent);
+    return lines[0] + "\n" + lines.slice(1).map(l => pad + l).join("\n");
+  }
+
   function nodeToMarkdown(node, ctx, state) {
     if (!node) return "";
     if (node.nodeType === Node.TEXT_NODE) return node.textContent || "";
@@ -891,15 +909,28 @@
 
     if (tag === "br") return "\n";
 
+    // ✅ FIX: codeblock extraction preserves newlines (prefer innerText)
     if (tag === "pre") {
       const codeEl = el.querySelector("code");
       const cls = (codeEl?.className || "").toString();
       const m = cls.match(/language-([a-z0-9_+-]+)/i);
       const lang = m?.[1] || (codeEl?.getAttribute?.("data-language") || "");
-      const code = (codeEl ? codeEl.textContent : el.textContent) || "";
-      return `\n\`\`\`${lang}\n${code.replace(/\n+$/g, "")}\n\`\`\`\n`;
+
+      let code =
+        (codeEl && typeof codeEl.innerText === "string" && codeEl.innerText) ||
+        (typeof el.innerText === "string" && el.innerText) ||
+        (codeEl ? codeEl.textContent : el.textContent) ||
+        "";
+
+      code = code.replace(/\r\n/g, "\n").replace(/\n+$/g, "");
+      return `\n\`\`\`${lang}\n${code}\n\`\`\`\n`;
     }
-    if (tag === "code") return `\`${escapeMdInline(el.textContent || "")}\``;
+
+    // inline code (but avoid turning code inside <pre> into inline ticks if DOM changes)
+    if (tag === "code") {
+      if (el.closest && el.closest("pre")) return ""; // let <pre> handle it
+      return `\`${escapeMdInline(el.textContent || "")}\``;
+    }
 
     const hm = tag.match(/^h([1-6])$/);
     if (hm) {
@@ -949,13 +980,27 @@
     }
     if (tag === "hr") return "\n---\n";
 
+    // ✅ FIX: don't flatten newlines if list item contains code fences
     if (tag === "ul" || tag === "ol") {
       const items = Array.from(el.children).filter(c => c.tagName?.toLowerCase()==="li" && isVisibleEl(c));
       const ordered = tag === "ol";
       const lines = items.map((li, i) => {
         const prefix = ordered ? `${i+1}. ` : `- `;
-        const content = childrenToMd(li, { ...ctx, listLevel:(ctx.listLevel||0)+1 }, state).trim().replace(/\n+/g," ");
-        return `${"  ".repeat(ctx.listLevel||0)}${prefix}${content}`;
+        const level = (ctx.listLevel||0);
+        const baseIndent = "  ".repeat(level);
+        const contentIndentSpaces = baseIndent.length + prefix.length;
+
+        let raw = childrenToMd(li, { ...ctx, listLevel: level + 1 }, state).trim();
+
+        const hasFence = raw.includes("```");
+        if (!hasFence) {
+          raw = raw.replace(/\n+/g, " ");
+        } else {
+          raw = raw.replace(/\n{3,}/g, "\n\n");
+          raw = indentMultilineForList(raw, contentIndentSpaces);
+        }
+
+        return `${baseIndent}${prefix}${raw}`;
       });
       return `\n${lines.join("\n")}\n`;
     }
